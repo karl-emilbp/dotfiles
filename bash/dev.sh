@@ -10,45 +10,58 @@
 set -euo pipefail
 
 # Layout
-RIGHT_WIDTH="38%"     # width of the right column
-RIGHT2_HEIGHT="50%"   # height of RIGHT2 within the right column (50% = equal halves)
+RIGHT_WIDTH="50%"     # width of the right column
 
 # Command to start in each pane ("" = just a shell)
-LEFT_CMD="nvim ."
-RIGHT1_CMD=""
-RIGHT2_CMD=""
+LEFT_CMD=""
+RIGHT_CMD=""
 
-FOCUS="LEFT"          # pane to focus on open: LEFT, RIGHT1 or RIGHT2
+FOCUS="LEFT"          # pane to focus on open: LEFT or RIGHT
 
 dir=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
 name=$(basename "$dir" | tr '.: ' '___')
 
-open_workspace() {
-  if ! tmux has-session -t "=$name" 2>/dev/null; then
-    local cols lines left right1 right2
-    cols=$(tput cols 2>/dev/null || echo 250)
-    lines=$(tput lines 2>/dev/null || echo 65)
+nvim_sock() { echo "${XDG_RUNTIME_DIR:-/tmp}/dev-$1.nvim"; }
 
-    left=$(tmux new-session -d -P -F '#{pane_id}' -s "$name" -n main -c "$dir" -x "$cols" -y "$lines")
-    right1=$(tmux split-window -h -P -F '#{pane_id}' -t "$left" -l "$RIGHT_WIDTH" -c "$dir")
-    right2=$(tmux split-window -v -P -F '#{pane_id}' -t "$right1" -l "$RIGHT2_HEIGHT" -c "$dir")
+nvim_alive() { nvim --server "$1" --remote-expr 1 >/dev/null 2>&1; }
+
+tabs=()
+add_tab() {
+  local flag=--tab
+  [ ${#tabs[@]} -eq 0 ] && flag=--window
+  tabs+=("$flag" --working-directory="$dir" --command="$(printf '%q ' "$@")")
+}
+
+open_workspace() {
+  local sock
+  sock=$(nvim_sock "$name")
+  if ! nvim_alive "$sock"; then
+    rm -f "$sock"
+    add_tab nvim --listen "$sock" .
+    tabs+=(--active)
+  fi
+
+  if ! tmux has-session -t "=$name" 2>/dev/null; then
+    local left right
+    left=$(tmux new-session -d -P -F '#{pane_id}' -s "$name" -n main -c "$dir")
+    right=$(tmux split-window -h -P -F '#{pane_id}' -t "$left" -l "$RIGHT_WIDTH" -c "$dir")
 
     run_in() { if [ -n "$2" ]; then tmux send-keys -t "$1" "$2" Enter; fi; }
     run_in "$left" "$LEFT_CMD"
-    run_in "$right1" "$RIGHT1_CMD"
-    run_in "$right2" "$RIGHT2_CMD"
+    run_in "$right" "$RIGHT_CMD"
 
     case "$FOCUS" in
-      RIGHT1) tmux select-pane -t "$right1" ;;
-      RIGHT2) tmux select-pane -t "$right2" ;;
+      RIGHT) tmux select-pane -t "$right" ;;
       *) tmux select-pane -t "$left" ;;
     esac
   fi
 
-  if [ -n "${TMUX:-}" ]; then
-    exec tmux switch-client -t "=$name"
-  else
-    exec tmux attach-session -t "=$name"
+  if [ "$(tmux display-message -p -t "=$name:" '#{session_attached}')" = "0" ]; then
+    add_tab env -u TMUX tmux attach-session -t "=$name"
+  fi
+
+  if [ ${#tabs[@]} -gt 0 ]; then
+    gnome-terminal "${tabs[@]}"
   fi
 }
 
@@ -68,26 +81,35 @@ stop_workspace() {
   if [ -z "$target" ]; then
     if [ -n "${TMUX:-}" ]; then target=$(tmux display-message -p '#S'); else target=$name; fi
   fi
-  if ! tmux has-session -t "=$target" 2>/dev/null; then
+  local sock has_session=0
+  sock=$(nvim_sock "$target")
+  tmux has-session -t "=$target" 2>/dev/null && has_session=1
+  if [ "$has_session" -eq 0 ] && ! nvim_alive "$sock"; then
     echo "No workspace '$target' is open."
     return 0
   fi
 
   # 1. Quit Neovim cleanly, in whichever pane(s) it runs. :qa refuses if there are unsaved changes, which stops us here.
+  if nvim_alive "$sock"; then
+    nvim --server "$sock" --remote-send '<C-\><C-n>:qa<CR>' >/dev/null 2>&1 || true
+  fi
   local pane
-  for pane in $(nvim_panes "$target"); do
+  [ "$has_session" -eq 1 ] && for pane in $(nvim_panes "$target"); do
     tmux send-keys -t "$pane" Escape
     sleep 0.1
     tmux send-keys -t "$pane" ":qa" Enter
   done
+  nvim_running() { nvim_alive "$sock" || { [ "$has_session" -eq 1 ] && [ -n "$(nvim_panes "$target")" ]; }; }
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    [ -z "$(nvim_panes "$target")" ] && break
+    nvim_running || break
     sleep 0.2
   done
-  if [ -n "$(nvim_panes "$target")" ]; then
+  if nvim_running; then
     echo "Neovim has unsaved changes in '$target'. Save (:wa) or discard (:qa!) them, then run 'dev stop' again."
     return 1
   fi
+
+  [ "$has_session" -eq 1 ] || return 0
 
   # 2. Anything still running besides an idle shell?
   local busy
